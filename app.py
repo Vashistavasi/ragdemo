@@ -5,6 +5,11 @@ import streamlit as st
 
 from indexer import build_index
 from retriever import TicketRetriever
+from ticket_workflow import (
+    build_similarity_query,
+    create_ticket_from_user_input,
+    filter_similar_instances,
+)
 
 
 def llm_answer(query: str, contexts: List[str]) -> str:
@@ -47,13 +52,16 @@ def main() -> None:
     st.sidebar.header("Settings")
     st.sidebar.text_input("OpenAI API Key (optional)", key="openai_api_key", type="password")
     top_k = st.sidebar.slider("Top K results", min_value=1, max_value=10, value=3)
+    min_match_score = st.sidebar.slider("Similarity threshold", min_value=0.0, max_value=1.0, value=0.08, step=0.01)
     index_path = Path(".rag_index")
+    ticket_details_path = Path("data/ticket_details.csv")
+    resolution_notes_path = Path("data/ticket_resolution_notes.csv")
 
     if st.button("Build / Rebuild Index"):
         with st.spinner("Building TF-IDF index..."):
             build_index(
-                ticket_csv=Path("data/ticket_details.csv"),
-                notes_csv=Path("data/ticket_resolution_notes.csv"),
+                ticket_csv=ticket_details_path,
+                notes_csv=resolution_notes_path,
                 output_dir=index_path,
             )
         st.success("Index built successfully.")
@@ -63,22 +71,82 @@ def main() -> None:
         st.info("No index found yet. Click 'Build / Rebuild Index' first.")
         return
 
+    st.subheader("Create Ticket (Live Duplicate Check First)")
+    st.caption(
+        "As you type title/description, this automatically checks similar existing tickets before creation."
+    )
+
+    new_title = st.text_input("New Ticket Title", key="new_ticket_title")
+    new_description = st.text_area("New Ticket Description", key="new_ticket_description", height=120)
+    new_notes = st.text_area("New Ticket Notes", key="new_ticket_notes", height=100)
+    has_duplicate_query = bool(new_title.strip() or new_description.strip())
+    live_matches = []
+
+    if has_duplicate_query:
+        similar_query = build_similarity_query(new_title, new_description, new_notes)
+        raw_matches = retriever.search(similar_query, top_k=top_k)
+        live_matches = filter_similar_instances(raw_matches, min_match_score)
+        if live_matches:
+            st.warning(f"Found {len(live_matches)} similar ticket(s). Review before creating.")
+            for i, item in enumerate(live_matches, start=1):
+                notes_fields = item.get("notes_fields", {})
+                with st.expander(
+                    f"{i}. OrderID {item['order_id']} (score={item['score']:.4f})",
+                    expanded=(i == 1),
+                ):
+                    st.write(f"Status: {notes_fields.get('Status', '')}")
+                    st.write(f"Subject: {notes_fields.get('OtherSubject', '')}")
+                    st.write(f"Description: {notes_fields.get('Description', '')}")
+                    st.write(f"Resolution Notes: {notes_fields.get('TicketResolutionNotes', '')}")
+        else:
+            st.success("No similar tickets found above threshold.")
+    else:
+        st.info("Start typing title/description to run duplicate ticket suggestions.")
+
+    st.markdown("Type `create ticket` exactly to create. Any other input exits without creating.")
+    decision = st.text_input("Decision", key="new_ticket_decision")
+    if st.button("Create Ticket"):
+        if not (new_title.strip() and new_description.strip()):
+            st.warning("Title and description are required.")
+        elif decision.strip().lower() == "create ticket":
+            created = create_ticket_from_user_input(
+                title=new_title,
+                description=new_description,
+                notes=new_notes,
+                ticket_details_csv=ticket_details_path,
+                resolution_notes_csv=resolution_notes_path,
+            )
+            build_index(
+                ticket_csv=ticket_details_path,
+                notes_csv=resolution_notes_path,
+                output_dir=index_path,
+            )
+            st.success(
+                f"Ticket created: OrderID {created['order_id']} | "
+                f"IT Ticket {created['it_support_ticket']}."
+            )
+            st.session_state["new_ticket_decision"] = ""
+        else:
+            st.info("Exited without creating a ticket.")
+
+    st.divider()
     query = st.text_input("Ask about tickets, issues, compensation, or status")
-    if not query:
-        return
+    if query:
+        results = retriever.search(query, top_k=top_k)
+        st.subheader("Retrieved Results")
+        for i, result in enumerate(results, start=1):
+            with st.expander(
+                f"{i}. OrderID {result['order_id']} (score={result['score']:.4f})",
+                expanded=(i == 1),
+            ):
+                st.text(result["document"])
 
-    results = retriever.search(query, top_k=top_k)
-    st.subheader("Retrieved Results")
-    for i, result in enumerate(results, start=1):
-        with st.expander(f"{i}. OrderID {result['order_id']} (score={result['score']:.4f})", expanded=(i == 1)):
-            st.text(result["document"])
-
-    if st.checkbox("Generate grounded answer with LLM"):
-        contexts = [r["document"] for r in results]
-        with st.spinner("Generating answer..."):
-            answer = llm_answer(query, contexts)
-        st.subheader("LLM Answer")
-        st.write(answer)
+        if st.checkbox("Generate grounded answer with LLM"):
+            contexts = [r["document"] for r in results]
+            with st.spinner("Generating answer..."):
+                answer = llm_answer(query, contexts)
+            st.subheader("LLM Answer")
+            st.write(answer)
 
 
 if __name__ == "__main__":

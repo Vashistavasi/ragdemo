@@ -50,3 +50,18 @@ In the app:
 1. Click **Build / Rebuild Index**.
 2. Enter your query.
 3. Optionally provide an OpenAI API key and enable LLM answer synthesis.
+
+## New Ticket Creation Guard (Live RAG Suggestions First)
+
+The app places ticket creation at the top and enforces this workflow in **Create Ticket (Live Duplicate Check First)**:
+
+1. Start typing **title** and **description** (and optional notes).
+2. Similar existing tickets are checked and displayed automatically while typing.
+3. Type `create ticket` exactly and click **Create Ticket**.
+
+Behavior:
+
+- If decision is exactly `create ticket`, the app creates a new ticket row in:
+  - `data/ticket_details.csv`
+  - `data/ticket_resolution_notes.csv`
+- Any other decision exits without creating a ticket.
